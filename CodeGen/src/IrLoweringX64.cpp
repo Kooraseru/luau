@@ -8,6 +8,7 @@
 #include "Luau/IrUtils.h"
 #include "Luau/LoweringStats.h"
 
+#include "CodeGenUtils.h"
 #include "EmitBuiltinsX64.h"
 #include "EmitCommonX64.h"
 #include "EmitInstructionX64.h"
@@ -16,7 +17,10 @@
 #include "lstate.h"
 #include "lgc.h"
 
-LUAU_FASTFLAG(LuauCodegenImprovedExitSync)
+LUAU_FASTFLAG(LuauCodegenMultiLaneDot)
+LUAU_FASTFLAG(LuauCodegenBufferMergeStrict)
+LUAU_FASTFLAG(DebugLuauUserDefinedClassesRuntime)
+LUAU_FASTFLAGVARIABLE(LuauCodegenTruthyRestore)
 
 namespace Luau
 {
@@ -108,16 +112,6 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         inst.regX64 = regs.allocReg(SizeX64::dword, index);
 
         build.mov(inst.regX64, luauRegValueInt(vmRegOp(OP_A(inst))));
-        break;
-    case IrCmd::LOAD_INT64:
-        inst.regX64 = regs.allocReg(SizeX64::qword, index);
-
-        if (OP_A(inst).kind == IrOpKind::VmReg)
-            build.mov(inst.regX64, luauRegValueInt64(vmRegOp(OP_A(inst))));
-        else if (OP_A(inst).kind == IrOpKind::VmConst)
-            build.mov(inst.regX64, luauConstantValue(vmConstOp(OP_A(inst))));
-        else
-            CODEGEN_ASSERT(!"Unsupported instruction form");
         break;
     case IrCmd::LOAD_FLOAT:
         inst.regX64 = regs.allocReg(SizeX64::xmmword, index);
@@ -298,29 +292,6 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         else
             CODEGEN_ASSERT(!"Unsupported instruction form");
         break;
-    case IrCmd::STORE_INT64:
-        if (OP_B(inst).kind == IrOpKind::Constant)
-        {
-            int64_t value = int64Op(OP_B(inst));
-
-            // x64 mov r/m64, imm32 sign-extends
-            // otherwise we use register for values outside that range
-            if (value >= INT32_MIN && value <= INT32_MAX)
-            {
-                build.mov(luauRegValueInt64(vmRegOp(OP_A(inst))), int32_t(value));
-            }
-            else
-            {
-                ScopedRegX64 tmp{regs, SizeX64::qword};
-                build.mov64(tmp.reg, value);
-                build.mov(luauRegValueInt64(vmRegOp(OP_A(inst))), tmp.reg);
-            }
-        }
-        else if (OP_B(inst).kind == IrOpKind::Inst)
-            build.mov(luauRegValueInt64(vmRegOp(OP_A(inst))), regOp(OP_B(inst)));
-        else
-            CODEGEN_ASSERT(!"Unsupported instruction form");
-        break;
     case IrCmd::STORE_VECTOR:
         storeFloat(luauRegValueVector(vmRegOp(OP_A(inst)), 0), OP_B(inst));
         storeFloat(luauRegValueVector(vmRegOp(OP_A(inst)), 1), OP_C(inst));
@@ -370,32 +341,6 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
             else
             {
                 build.vmovsd(valueLhs, regOp(OP_C(inst)));
-            }
-        }
-        else if (tagOp(OP_B(inst)) == LUA_TINTEGER)
-        {
-            OperandX64 valueLhs = OP_A(inst).kind == IrOpKind::Inst ? qword[regOp(OP_A(inst)) + offsetof(TValue, value) + addrOffset]
-                                                                    : luauRegValueInt64(vmRegOp(OP_A(inst)));
-
-            if (OP_C(inst).kind == IrOpKind::Constant)
-            {
-                int64_t value = int64Op(OP_C(inst));
-
-                // x64 mov r/m64, imm32 sign-extends
-                if (value >= INT32_MIN && value <= INT32_MAX)
-                {
-                    build.mov(valueLhs, int32_t(value));
-                }
-                else
-                {
-                    ScopedRegX64 tmp{regs, SizeX64::qword};
-                    build.mov64(tmp.reg, value);
-                    build.mov(valueLhs, tmp.reg);
-                }
-            }
-            else
-            {
-                build.mov(valueLhs, regOp(OP_C(inst)));
             }
         }
         else if (isGCO(tagOp(OP_B(inst))))
@@ -1451,10 +1396,33 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         ScopedRegX64 tmp1{regs};
         ScopedRegX64 tmp2{regs};
 
-        RegisterX64 tmpa = vecOp(OP_A(inst), tmp1);
-        RegisterX64 tmpb = (OP_A(inst) == OP_B(inst)) ? tmpa : vecOp(OP_B(inst), tmp2);
+        if (FFlag::LuauCodegenMultiLaneDot)
+        {
+            int lanes = intOp(OP_C(inst));
+            CODEGEN_ASSERT(lanes == 3 || lanes == 4);
 
-        build.vdpps(inst.regX64, tmpa, tmpb, 0x71); // 7 = 0b0111, sum first 3 products into first float
+            if (lanes == 4)
+            {
+                RegisterX64 tmpa = regOp(OP_A(inst));
+                RegisterX64 tmpb = (OP_A(inst) == OP_B(inst)) ? tmpa : regOp(OP_B(inst));
+
+                build.vdpps(inst.regX64, tmpa, tmpb, lanes == 4 ? 0xf1 : 0x71); // 0xf = 0b0111, sum all 4 products into first float
+            }
+            else
+            {
+                RegisterX64 tmpa = vecOp(OP_A(inst), tmp1);
+                RegisterX64 tmpb = (OP_A(inst) == OP_B(inst)) ? tmpa : vecOp(OP_B(inst), tmp2);
+
+                build.vdpps(inst.regX64, tmpa, tmpb, 0x71); // 0x7 = 0b0111, sum first 3 products into first float
+            }
+        }
+        else
+        {
+            RegisterX64 tmpa = vecOp(OP_A(inst), tmp1);
+            RegisterX64 tmpb = (OP_A(inst) == OP_B(inst)) ? tmpa : vecOp(OP_B(inst), tmp2);
+
+            build.vdpps(inst.regX64, tmpa, tmpb, 0x71); // 7 = 0b0111, sum first 3 products into first float
+        }
         break;
     }
     case IrCmd::EXTRACT_VEC:
@@ -1468,6 +1436,9 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
     {
         // TODO: if we have a single user which is a STORE_INT, we are missing the opportunity to write directly to target
         inst.regX64 = regs.allocRegOrReuse(SizeX64::dword, index, {OP_A(inst), OP_B(inst)});
+
+        // Get rhs register early, so a potential restore happens on both sides of a conditional control flow
+        RegisterX64 opB = FFlag::LuauCodegenTruthyRestore && OP_B(inst).kind == IrOpKind::Inst ? regOp(OP_B(inst)) : noreg;
 
         Label saveOne, saveZero, exit;
 
@@ -1493,7 +1464,7 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         }
         else
         {
-            build.cmp(regOp(OP_B(inst)), 0);
+            build.cmp(FFlag::LuauCodegenTruthyRestore ? opB : regOp(OP_B(inst)), 0);
             build.jcc(ConditionX64::Equal, saveOne);
         }
 
@@ -1687,17 +1658,6 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
                     build.cmov(ConditionX64::NotEqual, inst.regX64, tmp2.reg);
                 }
             }
-        }
-        else if (tagOp(OP_B(inst)) == LUA_TINTEGER)
-        {
-            if (OP_C(inst).kind == IrOpKind::Constant)
-                build.cmp(regOp(OP_D(inst)), memRegInt64Op(OP_C(inst))); // swapped arguments
-            else if (OP_D(inst).kind == IrOpKind::Constant)
-                build.cmp(regOp(OP_C(inst)), memRegInt64Op(OP_D(inst)));
-            else
-                build.cmp(regOp(OP_C(inst)), regOp(OP_D(inst)));
-
-            build.setcc(getConditionInt(cond), byteReg(inst.regX64));
         }
         else
         {
@@ -1944,10 +1904,21 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         build.jcc(ConditionX64::NotZero, labelOp(OP_C(inst))); // No tag method
 
         ScopedRegX64 tmp2{regs, SizeX64::qword};
-        build.mov(tmp2.reg, qword[rState + offsetof(lua_State, global)]);
+
+        Label done;
 
         {
             ScopedSpills spillGuard(regs);
+
+            Label uncached;
+            build.test(byte[tmp.reg + offsetof(LuaTable, readonly)], 2);
+            build.jcc(ConditionX64::Zero, uncached);
+            build.mov(inst.regX64, qword[tmp.reg + offsetof(LuaTable, array)]);
+            build.lea(inst.regX64, addr[inst.regX64 - int32_t((1 + intOp(OP_B(inst))) * sizeof(TValue))]);
+            build.jmp(done);
+            build.setLabel(uncached);
+
+            build.mov(tmp2.reg, qword[rState + offsetof(lua_State, global)]);
 
             IrCallWrapperX64 callWrap(regs, build, index);
             callWrap.addArgument(SizeX64::qword, tmp);
@@ -1959,6 +1930,8 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
 
         build.test(inst.regX64, inst.regX64);
         build.jcc(ConditionX64::Zero, labelOp(OP_C(inst))); // No tag method
+
+        build.setLabel(done);
         break;
     }
     case IrCmd::NEW_USERDATA:
@@ -2065,6 +2038,11 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         inst.regX64 = regs.allocRegOrReuse(SizeX64::xmmword, index, {OP_A(inst)});
 
         build.vpinsrd(inst.regX64, regOp(OP_A(inst)), build.i32(LUA_TVECTOR), 3);
+        break;
+    case IrCmd::UNTAG_VECTOR:
+        inst.regX64 = regs.allocRegOrReuse(SizeX64::xmmword, index, {OP_A(inst)});
+
+        build.vandps(inst.regX64, regOp(OP_A(inst)), vectorAndMaskOp());
         break;
     case IrCmd::TRUNCATE_UINT:
         inst.regX64 = regs.allocRegOrReuse(SizeX64::dword, index, {OP_A(inst)});
@@ -2216,6 +2194,23 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         emitDispatchLuauCall(build, helpers);
 
         build.setLabel(cont);
+        break;
+    }
+    case IrCmd::INVOKE_NAMECALL:
+    {
+        regs.assertAllFree();
+        regs.assertNoSpills();
+
+        emitFallback(regs, build, offsetof(NativeContext, callNamecall), uintOp(OP_A(inst)));
+
+        Label complete;
+        build.test(rax, rax);
+        build.jcc(ConditionX64::Zero, complete);
+        build.test(al, 1); // Check for CALL_FALLBACK_YIELD using lowest bit (closure pointers are aligned so it is never set for them)
+        build.jcc(ConditionX64::NotZero, helpers.exitNoContinueVm);
+        emitDispatchLuauCall(build, helpers);
+
+        build.setLabel(complete);
         break;
     }
     case IrCmd::DO_ARITH:
@@ -2371,6 +2366,9 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         // Constant tags which don't require boolean value check should've been removed in constant folding
         CODEGEN_ASSERT(OP_A(inst).kind != IrOpKind::Constant || tagOp(OP_A(inst)) == LUA_TBOOLEAN);
 
+        // Get rhs register early, so a potential restore happens on both sides of a conditional control flow
+        RegisterX64 opB = FFlag::LuauCodegenTruthyRestore && OP_B(inst).kind == IrOpKind::Inst ? regOp(OP_B(inst)) : noreg;
+
         Label skip;
 
         if (OP_A(inst).kind != IrOpKind::Constant)
@@ -2387,7 +2385,11 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         // fail to fallback on 'false' boolean value (falsy)
         if (OP_B(inst).kind != IrOpKind::Constant)
         {
-            build.cmp(memRegUintOp(OP_B(inst)), 0);
+            if (FFlag::LuauCodegenTruthyRestore && OP_B(inst).kind == IrOpKind::Inst)
+                build.cmp(opB, 0);
+            else
+                build.cmp(memRegUintOp(OP_B(inst)), 0);
+
             jumpOrAbortOnUndef(ConditionX64::Equal, OP_C(inst), index, next);
         }
         else
@@ -2499,6 +2501,13 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         // Determine which registers we will need
         bool hasIntegerCheck = OP_E(inst).kind != IrOpKind::Undef;
         bool needsExtendedBoundsRegs = OP_B(inst).kind == IrOpKind::Inst && !(accessSize == 1 && minOffset == 0);
+        bool needsIntegerConversion = false;
+
+        if (FFlag::LuauCodegenBufferMergeStrict && hasIntegerCheck)
+        {
+            IrInst* base = function.asInstOp(OP_B(inst));
+            needsIntegerConversion = !base || base->cmd != IrCmd::NUM_TO_INT || OP_A(base) != OP_E(inst);
+        }
 
         // For jumps to exit sync blocks to work, we need the same register allocation state at each potential taken branch
         RegisterX64 regA = OP_A(inst).kind == IrOpKind::Inst ? regOp(OP_A(inst)) : noreg;
@@ -2517,17 +2526,36 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
             tmp1.alloc(SizeX64::qword);
             tmp2.alloc(SizeX64::dword);
         }
+        else if (FFlag::LuauCodegenBufferMergeStrict && needsIntegerConversion)
+        {
+            tmp1.alloc(SizeX64::dword);
+        }
 
         Label fresh;
 
-        // Check if we are acting not only as a guard for the size, but as a guard that offset represents an exact integer
+        // Check if we are acting not only as a guard for the size, but as a guard that E represents an exact integer
         if (hasIntegerCheck)
         {
-            CODEGEN_ASSERT(getCmdValueKind(function.instOp(OP_B(inst)).cmd) == IrValueKind::Int);
-            CODEGEN_ASSERT(!producesDirtyHighRegisterBits(function.instOp(OP_B(inst)).cmd)); // Ensure that high register bits are cleared
+            if (FFlag::LuauCodegenBufferMergeStrict)
+            {
+                RegisterX64 integer = regB;
 
-            // Convert integer back to double
-            build.vcvtsi2sd(tmpXmm.reg, tmpXmm.reg, regB);
+                if (needsIntegerConversion)
+                {
+                    integer = dwordReg(tmp1.reg);
+                    build.vcvttsd2si(integer, regE);
+                }
+
+                build.vcvtsi2sd(tmpXmm.reg, tmpXmm.reg, integer);
+            }
+            else
+            {
+                CODEGEN_ASSERT(getCmdValueKind(function.instOp(OP_B(inst)).cmd) == IrValueKind::Int);
+                CODEGEN_ASSERT(!producesDirtyHighRegisterBits(function.instOp(OP_B(inst)).cmd)); // Ensure that high register bits are cleared
+
+                // Convert integer back to double
+                build.vcvtsi2sd(tmpXmm.reg, tmpXmm.reg, regB);
+            }
 
             build.vucomisd(tmpXmm.reg, regE); // Sets ZF=1 if equal or NaN, PF=1 on NaN
 
@@ -2608,6 +2636,20 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         ScopedRegX64 tmp{regs, SizeX64::xmmword};
 
         jumpOnNumberCmp(build, tmp.reg, memRegDoubleOp(OP_A(inst)), memRegDoubleOp(OP_B(inst)), getNegatedCondition(cond), fail, false);
+
+        finalizeTargetLabel(OP_D(inst), index, fresh);
+        break;
+    }
+    case IrCmd::CHECK_CMP_FLOAT:
+    {
+        IrCondition cond = conditionOp(OP_C(inst));
+
+        Label fresh;
+        Label& fail = getTargetLabel(OP_D(inst), index, fresh);
+
+        ScopedRegX64 tmp{regs, SizeX64::xmmword};
+
+        jumpOnNumberCmp(build, tmp.reg, memRegFloatOp(OP_A(inst)), memRegFloatOp(OP_B(inst)), getNegatedCondition(cond), fail, true);
 
         finalizeTargetLabel(OP_D(inst), index, fresh);
         break;
@@ -3237,6 +3279,94 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         inst.regX64 = regs.takeReg(xmm0, index);
         break;
     }
+    case IrCmd::CALL_ATOMIC_NOGC_NUM:
+    {
+        IrCallWrapperX64 callWrap(regs, build, index);
+        ScopedRegX64 ctx{regs, SizeX64::qword};
+        build.mov64(ctx.reg, int64Op(OP_D(inst)));
+        callWrap.addArgument(SizeX64::qword, rState);
+        callWrap.addArgument(SizeX64::qword, ctx);
+        callWrap.addArgument(SizeX64::qword, addr[regOp(OP_B(inst)) + offsetof(Udata, data)], OP_B(inst));
+
+        callWrap.call(build.i64(int64Op(OP_A(inst))));
+        inst.regX64 = regs.takeReg(xmm0, index);
+        break;
+    }
+    case IrCmd::CALL_ATOMIC_NOGC_INT:
+    {
+        IrCallWrapperX64 callWrap(regs, build, index);
+        ScopedRegX64 ctx{regs, SizeX64::qword};
+        build.mov64(ctx.reg, int64Op(OP_D(inst)));
+        callWrap.addArgument(SizeX64::qword, rState);
+        callWrap.addArgument(SizeX64::qword, ctx);
+        callWrap.addArgument(SizeX64::qword, addr[regOp(OP_B(inst)) + offsetof(Udata, data)], OP_B(inst));
+
+        callWrap.call(build.i64(int64Op(OP_A(inst))));
+        inst.regX64 = regs.takeReg(eax, index);
+        break;
+    }
+    case IrCmd::CALL_ATOMIC_GC:
+    {
+        IrCallWrapperX64 callWrap(regs, build, index);
+        ScopedRegX64 callee{regs, SizeX64::qword};
+        build.mov64(callee.reg, int64Op(OP_A(inst)));
+        ScopedRegX64 ctx{regs, SizeX64::qword};
+        build.mov64(ctx.reg, int64Op(OP_D(inst)));
+        callWrap.addArgument(SizeX64::qword, rState);
+        callWrap.addArgument(SizeX64::qword, callee);
+        callWrap.addArgument(SizeX64::qword, ctx);
+        callWrap.addArgument(SizeX64::qword, addr[regOp(OP_B(inst)) + offsetof(Udata, data)], OP_B(inst));
+        callWrap.addArgument(SizeX64::dword, int32_t(vmRegOp(OP_C(inst))));
+        callWrap.call(build.i64(reinterpret_cast<int64_t>(&callAtomicGc)));
+        build.mov(rBase, qword[rState + offsetof(lua_State, base)]); // the callee may have reallocated the stack
+        break;
+    }
+    case IrCmd::CALL_ATOMIC_GC_GATED:
+    {
+        IrCallWrapperX64 callWrap(regs, build, index);
+        ScopedRegX64 callee{regs, SizeX64::qword};
+        build.mov64(callee.reg, int64Op(OP_A(inst)));
+        ScopedRegX64 ctx{regs, SizeX64::qword};
+        build.mov64(ctx.reg, int64Op(OP_D(inst)));
+        callWrap.addArgument(SizeX64::qword, rState);
+        callWrap.addArgument(SizeX64::qword, callee);
+        callWrap.addArgument(SizeX64::qword, ctx);
+        callWrap.addArgument(SizeX64::qword, addr[regOp(OP_B(inst)) + offsetof(Udata, data)], OP_B(inst));
+        callWrap.addArgument(SizeX64::dword, int32_t(vmRegOp(OP_C(inst))));
+        callWrap.call(build.i64(reinterpret_cast<int64_t>(&callAtomicGcGated)));
+        build.mov(rBase, qword[rState + offsetof(lua_State, base)]); // the callee may have reallocated the stack
+        inst.regX64 = regs.takeReg(eax, index);
+        break;
+    }
+    case IrCmd::CALL_ATOMIC_NOGC_VEC:
+    {
+        CODEGEN_ASSERT(LUA_VECTOR_DOUBLE == 0);
+        IrCallWrapperX64 callWrap(regs, build, index);
+        ScopedRegX64 ctx{regs, SizeX64::qword};
+        build.mov64(ctx.reg, int64Op(OP_D(inst)));
+        callWrap.addArgument(SizeX64::qword, rState);
+        callWrap.addArgument(SizeX64::qword, ctx);
+        callWrap.addArgument(SizeX64::qword, addr[regOp(OP_B(inst)) + offsetof(Udata, data)], OP_B(inst));
+
+        ScopedRegX64 outPtr{regs, SizeX64::qword};
+        build.lea(outPtr.reg, luauRegAddress(vmRegOp(OP_C(inst))));
+        callWrap.addArgument(SizeX64::qword, outPtr);
+
+        callWrap.call(build.i64(int64Op(OP_A(inst))));
+        break;
+    }
+    case IrCmd::CALL_ATOMIC_NOGC_BOXED:
+    {
+        IrCallWrapperX64 callWrap(regs, build, index);
+        ScopedRegX64 ctx{regs, SizeX64::qword};
+        build.mov64(ctx.reg, int64Op(OP_D(inst)));
+        callWrap.addArgument(SizeX64::qword, rState);
+        callWrap.addArgument(SizeX64::qword, ctx);
+        callWrap.addArgument(SizeX64::qword, addr[regOp(OP_B(inst)) + offsetof(Udata, data)], OP_B(inst));
+        callWrap.addArgument(SizeX64::qword, addr[regOp(OP_C(inst)) + offsetof(Udata, data)], OP_C(inst));
+        callWrap.call(build.i64(int64Op(OP_A(inst))));
+        break;
+    }
     case IrCmd::GET_TYPE:
     {
         inst.regX64 = regs.allocReg(SizeX64::qword, index);
@@ -3337,6 +3467,35 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         storeFloat(dword[bufferAddrOp(OP_A(inst), OP_B(inst), tagOp(OP_D(inst)))], OP_C(inst));
         break;
 
+    case IrCmd::BUFFER_READVECTOR:
+    {
+        CODEGEN_ASSERT(intOp(OP_D(inst)) == 2 || intOp(OP_D(inst)) == 3);
+        inst.regX64 = regs.allocReg(SizeX64::xmmword, index);
+
+        // vmovsd loads x,y into the low 64 bits and zeroes the upper lanes, so a 2-component read is already [x, y, 0, 0]
+        build.vmovsd(inst.regX64, qword[bufferAddrOp(OP_A(inst), OP_B(inst), tagOp(OP_C(inst)))]);
+
+        if (intOp(OP_D(inst)) == 3)
+            build.vpinsrd(inst.regX64, inst.regX64, dword[bufferAddrOp(OP_A(inst), OP_B(inst), tagOp(OP_C(inst))) + 8], 2);
+        break;
+    }
+
+    case IrCmd::BUFFER_WRITEVECTOR:
+    {
+        CODEGEN_ASSERT(intOp(OP_E(inst)) == 2 || intOp(OP_E(inst)) == 3);
+        RegisterX64 value = regOp(OP_C(inst));
+
+        build.vmovsd(qword[bufferAddrOp(OP_A(inst), OP_B(inst), tagOp(OP_D(inst)))], value); // x, y
+
+        if (intOp(OP_E(inst)) == 3)
+        {
+            ScopedRegX64 tmp{regs, SizeX64::xmmword};
+            build.vpshufps(tmp.reg, value, value, 0b10); // move lane 2 (z) into lane 0
+            build.vmovss(dword[bufferAddrOp(OP_A(inst), OP_B(inst), tagOp(OP_D(inst))) + 8], tmp.reg);
+        }
+        break;
+    }
+
     case IrCmd::BUFFER_READF64:
         inst.regX64 = regs.allocReg(SizeX64::xmmword, index);
 
@@ -3382,6 +3541,15 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         {
             CODEGEN_ASSERT(!"Unsupported instruction form");
         }
+        break;
+    case IrCmd::BUFFER_READF32X4:
+        inst.regX64 = regs.allocReg(SizeX64::xmmword, index);
+
+        build.vmovups(inst.regX64, xmmword[bufferAddrOp(OP_A(inst), OP_B(inst), tagOp(OP_C(inst)))]);
+        break;
+    case IrCmd::BUFFER_WRITEF32X4:
+
+        build.vmovups(xmmword[bufferAddrOp(OP_A(inst), OP_B(inst), tagOp(OP_D(inst)))], regOp(OP_C(inst)));
         break;
 
     case IrCmd::CHECK_DIV_INT64:
@@ -3831,6 +3999,35 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
         jumpOrFallthrough(blockOp(OP_C(inst)), next);
         break;
     }
+    case IrCmd::FALLBACK_NEWCLASS:
+        LUAU_ASSERT(FFlag::DebugLuauUserDefinedClassesRuntime);
+        CODEGEN_ASSERT(OP_B(inst).kind == IrOpKind::VmReg);
+        CODEGEN_ASSERT(OP_C(inst).kind == IrOpKind::VmReg || OP_C(inst).kind == IrOpKind::Undef);
+
+        emitFallback(regs, build, offsetof(NativeContext, executeNEWCLASS), uintOp(OP_A(inst)));
+        break;
+    case IrCmd::FALLBACK_NEWCLASSMEMBER:
+        LUAU_ASSERT(FFlag::DebugLuauUserDefinedClassesRuntime);
+        CODEGEN_ASSERT(OP_B(inst).kind == IrOpKind::VmReg);
+        CODEGEN_ASSERT(OP_C(inst).kind == IrOpKind::VmReg);
+
+        emitFallback(regs, build, offsetof(NativeContext, executeNEWCLASSMEMBER), uintOp(OP_A(inst)));
+        break;
+    case IrCmd::FALLBACK_GETPRIVATEFIELD:
+        LUAU_ASSERT(FFlag::DebugLuauUserDefinedClassesRuntime);
+        CODEGEN_ASSERT(OP_B(inst).kind == IrOpKind::VmReg);
+        CODEGEN_ASSERT(OP_C(inst).kind == IrOpKind::VmReg);
+        CODEGEN_ASSERT(OP_D(inst).kind == IrOpKind::Constant);
+
+        emitFallback(regs, build, offsetof(NativeContext, executeGETPRIVATEFIELD), uintOp(OP_A(inst)));
+        break;
+    case IrCmd::FALLBACK_SETPRIVATEFIELD:
+        LUAU_ASSERT(FFlag::DebugLuauUserDefinedClassesRuntime);
+        CODEGEN_ASSERT(OP_B(inst).kind == IrOpKind::VmReg);
+        CODEGEN_ASSERT(OP_C(inst).kind == IrOpKind::VmReg);
+
+        emitFallback(regs, build, offsetof(NativeContext, executeSETPRIVATEFIELD), uintOp(OP_A(inst)));
+        break;
 
     // Pseudo instructions
     case IrCmd::NOP:
@@ -3848,7 +4045,7 @@ void IrLoweringX64::lowerInst(IrInst& inst, uint32_t index, const IrBlock& next)
     regs.freeLastUseRegs(inst, index);
 
     // Free register if there is no user of the result
-    if (FFlag::LuauCodegenCmpAnySideEffecting && inst.lastUse == 0 && hasResult(inst.cmd))
+    if (inst.lastUse == 0 && hasResult(inst.cmd))
     {
         regs.freeReg(inst.regX64);
         inst.regX64 = noreg;
@@ -3864,18 +4061,11 @@ void IrLoweringX64::startBlock(const IrBlock& curr)
 
     if (curr.kind == IrBlockKind::ExitSync)
     {
-        if (FFlag::LuauCodegenImprovedExitSync)
-        {
-            uint32_t blockIdx = function.getBlockIndex(curr);
-            regs.setupExitSyncEntry(blockIdx);
+        uint32_t blockIdx = function.getBlockIndex(curr);
+        regs.setupExitSyncEntry(blockIdx);
 
-            // With register state restored, we can restore value location tracking
-            valueTracker.setupExitSyncEntry(blockIdx);
-        }
-        else
-        {
-            regs.setupExitSyncEntry(function.getBlockIndex(curr));
-        }
+        // With register state restored, we can restore value location tracking
+        valueTracker.setupExitSyncEntry(blockIdx);
     }
 }
 
@@ -4216,10 +4406,6 @@ OperandX64 IrLoweringX64::memRegInt64Op(IrOp op)
         return regOp(op);
     case IrOpKind::Constant:
         return build.i64(int64Op(op));
-    case IrOpKind::VmReg:
-        return luauRegValueInt64(vmRegOp(op));
-    case IrOpKind::VmConst:
-        return luauConstantValue(vmConstOp(op));
     default:
         CODEGEN_ASSERT(!"Unsupported operand kind");
     }

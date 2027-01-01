@@ -9,6 +9,7 @@
 #include <math.h>
 
 LUAU_FASTFLAG(LuauExperimentalIfLocalAnalysis)
+LUAU_FASTFLAG(DebugLuauTryCatchSyntax)
 LUAU_FASTFLAG(LuauExperimentalWhileLocalAnalysis)
 
 namespace Luau
@@ -326,18 +327,6 @@ struct AstJsonEncoder : public AstVisitor
         writeNode(
             node,
             "AstExprConstantNumber",
-            [&]()
-            {
-                write("value", node->value);
-            }
-        );
-    }
-
-    void write(class AstExprConstantInteger* node)
-    {
-        writeNode(
-            node,
-            "AstExprConstantInteger",
             [&]()
             {
                 write("value", node->value);
@@ -796,6 +785,22 @@ struct AstJsonEncoder : public AstVisitor
                 {
                     write("conditionLocal", node->conditionLocal);
                 }
+            }
+        );
+    }
+
+    void write(class AstStatTryCatch* node)
+    {
+        LUAU_ASSERT(FFlag::DebugLuauTryCatchSyntax);
+
+        writeNode(
+            node,
+            "AstStatTryCatch",
+            [&]()
+            {
+                PROP(tryBody);
+                PROP(catchVar);
+                PROP(catchBody);
             }
         );
     }
@@ -1295,12 +1300,6 @@ struct AstJsonEncoder : public AstVisitor
         return false;
     }
 
-    bool visit(class AstExprConstantInteger* node) override
-    {
-        write(node);
-        return false;
-    }
-
     bool visit(class AstExprConstantString* node) override
     {
         write(node);
@@ -1410,6 +1409,12 @@ struct AstJsonEncoder : public AstVisitor
     }
 
     bool visit(class AstStatWhile* node) override
+    {
+        write(node);
+        return false;
+    }
+
+    bool visit(class AstStatTryCatch* node) override
     {
         write(node);
         return false;
