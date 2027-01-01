@@ -10,18 +10,16 @@
 #include "lfunc.h"
 #include "lgc.h"
 #include "ldo.h"
+#include "lmem.h"
 #include "ltm.h"
 #include "ludata.h"
 #include "lvm.h"
 #include "lnumutils.h"
 #include "lbuffer.h"
-#include "lvector.h"
 
 #include <string.h>
 
 LUAU_FASTFLAG(LuauGcTraceUdata)
-LUAU_FASTFLAGVARIABLE(LuauCoroutineFinally)
-LUAU_FASTFLAG(LuauLoadExplicitGcDisable)
 LUAU_FASTFLAG(LuauSaltedInterningTable)
 
 /*
@@ -477,23 +475,6 @@ int lua_toboolean(lua_State* L, int idx)
     return !l_isfalse(o);
 }
 
-int64_t lua_tointeger64(lua_State* L, int idx, int* isinteger)
-{
-    const TValue* o = index2addr(L, idx);
-    if (ttisinteger(o))
-    {
-        if (isinteger)
-            *isinteger = 1;
-        return lvalue(o);
-    }
-    else
-    {
-        if (isinteger)
-            *isinteger = 0;
-        return 0;
-    }
-}
-
 const char* lua_tolstring(lua_State* L, int idx, size_t* len)
 {
     StkId o = index2addr(L, idx);
@@ -698,13 +679,6 @@ void lua_pushinteger(lua_State* L, int n)
 {
     ensure_stack(L, 1);
     setnvalue(L->top, cast_num(n));
-    api_incr_top(L);
-}
-
-void lua_pushinteger64(lua_State* L, int64_t n)
-{
-    ensure_stack(L, 1);
-    setlvalue(L->top, n);
     api_incr_top(L);
 }
 
@@ -1307,8 +1281,6 @@ int lua_costatus(lua_State* L, lua_State* co)
 
 int lua_hasfinalizers(lua_State* L)
 {
-    LUAU_ASSERT(FFlag::LuauCoroutineFinally);
-
     return L->finalizers ? 1 : 0;
 }
 
@@ -1356,8 +1328,6 @@ static int runfinalizercont(lua_State* L, int status)
 
 void lua_pushfinalizerfunction(lua_State* L, lua_State* co, int toclose)
 {
-    LUAU_ASSERT(FFlag::LuauCoroutineFinally);
-
     api_check(L, L->status == LUA_OK);
     api_check(L, co != nullptr && co != L);
     api_check(L, L->global == co->global);
@@ -1381,8 +1351,6 @@ void lua_pushfinalizerfunction(lua_State* L, lua_State* co, int toclose)
 
 void lua_addfinalizer(lua_State* L, lua_State* co, int idx)
 {
-    LUAU_ASSERT(FFlag::LuauCoroutineFinally);
-
     api_check(L, co != nullptr);
     api_check(L, !lua_isnoneornil(L, idx));
 
@@ -1444,7 +1412,7 @@ int lua_gc(lua_State* L, int what, int data)
     }
     case LUA_GCCOLLECT:
     {
-        if (FFlag::LuauLoadExplicitGcDisable && g->gcdisabled != 0)
+        if (g->gcdisabled != 0)
             break;
 
         luaC_fullgc(L);
@@ -1468,7 +1436,7 @@ int lua_gc(lua_State* L, int what, int data)
     }
     case LUA_GCSTEP:
     {
-        if (FFlag::LuauLoadExplicitGcDisable && g->gcdisabled != 0)
+        if (g->gcdisabled != 0)
             break;
 
         size_t amount = (cast_to(size_t, data) << 10);
@@ -2268,12 +2236,6 @@ void lua_userdatadirectfield_setboolean(void* result, int b)
 {
     TValue* slot = LUA_VECTOR_DOUBLE ? static_cast<DirectFieldResult*>(result)->slot : static_cast<TValue*>(result);
     setbvalue(slot, b);
-}
-
-void lua_userdatadirectfield_setinteger64(void* result, int64_t n)
-{
-    TValue* slot = LUA_VECTOR_DOUBLE ? static_cast<DirectFieldResult*>(result)->slot : static_cast<TValue*>(result);
-    setlvalue(slot, n);
 }
 
 void lua_userdatadirectfield_setnil(void* result)

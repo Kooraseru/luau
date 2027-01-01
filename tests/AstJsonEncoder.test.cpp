@@ -12,11 +12,11 @@
 using namespace Luau;
 
 
-LUAU_FASTFLAG(LuauSingleTypeOptionalPackReturnsAttributeParens)
 LUAU_FASTFLAG(LuauExperimentalIfLocalSyntax)
 LUAU_FASTFLAG(LuauExperimentalIfLocalAnalysis)
 LUAU_FASTFLAG(LuauExperimentalWhileLocalSyntax)
 LUAU_FASTFLAG(LuauExperimentalWhileLocalAnalysis)
+LUAU_FASTFLAG(DebugLuauTryCatchSyntax)
 
 struct JsonEncoderFixture
 {
@@ -69,9 +69,6 @@ TEST_CASE("encode_constants")
     AstExprConstantNumber positiveInfinity{Location(), INFINITY};
     AstExprConstantNumber negativeInfinity{Location(), -INFINITY};
     AstExprConstantNumber nan{Location(), NAN};
-    AstExprConstantInteger intSmall{Location(), 42};
-    AstExprConstantInteger intNeg{Location(), -1};
-    AstExprConstantInteger intLarge{Location(), 0x7FFFFFFFFFFFFFFFLL};
 
     char escapeRaw[] = "a\x1d\0\\\"b";
     AstExprConstantString needsEscaping{Location(), {escapeRaw, sizeof(escapeRaw) - 1}, AstExprConstantString::QuoteStyle::QuotedSimple};
@@ -89,9 +86,6 @@ TEST_CASE("encode_constants")
     CHECK_EQ(R"({"type":"AstExprConstantNumber","location":"0,0 - 0,0","value":Infinity})", toJson(&positiveInfinity));
     CHECK_EQ(R"({"type":"AstExprConstantNumber","location":"0,0 - 0,0","value":-Infinity})", toJson(&negativeInfinity));
     CHECK_EQ(R"({"type":"AstExprConstantNumber","location":"0,0 - 0,0","value":NaN})", toJson(&nan));
-    CHECK_EQ(R"({"type":"AstExprConstantInteger","location":"0,0 - 0,0","value":42})", toJson(&intSmall));
-    CHECK_EQ(R"({"type":"AstExprConstantInteger","location":"0,0 - 0,0","value":-1})", toJson(&intNeg));
-    CHECK_EQ(R"({"type":"AstExprConstantInteger","location":"0,0 - 0,0","value":9223372036854775807})", toJson(&intLarge));
     CHECK_EQ("{\"type\":\"AstExprConstantString\",\"location\":\"0,0 - 0,0\",\"value\":\"a\\u001d\\u0000\\\\\\\"b\"}", toJson(&needsEscaping));
     CHECK_EQ("{\"type\":\"AstExprConstantString\",\"location\":\"0,0 - 0,0\",\"value\":\"x\\b\\f\\n\\r\\ty\"}", toJson(&hasShorthands));
     CHECK_EQ("{\"type\":\"AstExprConstantString\",\"location\":\"0,0 - 0,0\",\"value\":\"e\xc3\xa9\xf0\x9f\x98\x80\"}", toJson(&hasUtf8));
@@ -448,6 +442,18 @@ TEST_CASE_FIXTURE(JsonEncoderFixture, "encode_AstStatWhile_while_const")
     CHECK(toJson(statement) == expected);
 }
 
+TEST_CASE_FIXTURE(JsonEncoderFixture, "encode_AstStatTryCatch")
+{
+    ScopedFastFlag sff = {FFlag::DebugLuauTryCatchSyntax, true};
+
+    AstStat* statement = expectParseStatement("try catch e then end");
+
+    std::string_view expected =
+        R"({"type":"AstStatTryCatch","location":"0,0 - 0,20","tryBody":{"type":"AstStatBlock","location":"0,3 - 0,4","hasEnd":true,"body":[]},"catchVar":{"luauType":null,"name":"e","isConst":false,"type":"AstLocal","location":"0,10 - 0,11"},"catchBody":{"type":"AstStatBlock","location":"0,16 - 0,17","hasEnd":true,"body":[]}})";
+
+    CHECK(toJson(statement) == expected);
+}
+
 TEST_CASE_FIXTURE(JsonEncoderFixture, "encode_AstStatRepeat")
 {
     AstStat* statement = expectParseStatement("repeat until true");
@@ -583,8 +589,6 @@ TEST_CASE_FIXTURE(JsonEncoderFixture, "encode_AstStatDeclareClass")
 
 TEST_CASE_FIXTURE(JsonEncoderFixture, "encode_annotation")
 {
-    ScopedFastFlag sff{FFlag::LuauSingleTypeOptionalPackReturnsAttributeParens, true};
-
     AstStat* statement = expectParseStatement("type T = ((number) -> (string | nil)) & ((string) -> ())");
 
     std::string_view expected =

@@ -57,7 +57,7 @@ Indexed value tables are included only for pure selection. Dynamic labels skip
 both table implementations; the known 1024-elseif parser limit is reported.
 
 `dispatch` and the timed loop are marked native and protected from O2 inlining with the existing
-`DebugLuauNoInline` flag. A separate `--native-report` correctness process records
+`LuauNoInline` flag. A separate `--native-report` correctness process records
 compilation results and actual entries through the native execution gate for
 both exact protos. Function-table handlers are also marked native. Timed
 processes have no reporting hook. A compiled but unused

@@ -96,7 +96,7 @@ def source(shape, count, implementation, pattern, iterations, samples, diagnosti
             parts.append(head + " " + body(i))
         parts += ["else " + ("result = -19001" if shape == "value" else "return -19001"), "end", "return result"]
         code = "\n".join(parts)
-    prefix += "@native\n@debugnoinline\nlocal function dispatch(x, y)\n" + code + "\nend\n"
+    prefix += "@native\n@noinline\nlocal function dispatch(x, y)\n" + code + "\nend\n"
     state = 0
     checks = 0
     for x in probes:
@@ -110,7 +110,7 @@ def source(shape, count, implementation, pattern, iterations, samples, diagnosti
     prefix += "for i, x in probes do assert(dispatch(x, 17) == expected[i], 'result mismatch at '..i) end\n"
     prefix += f"assert(state == {state} and checks == {checks}, 'observable side effects differ')\nprint('CORRECT')\n"
     prefix += "local inputs = {" + ",".join(map(literal, inputs)) + "}\n"
-    prefix += "@native\n@debugnoinline\nlocal function measure(limit) local checksum = 0; for i = 1, limit do checksum += dispatch(inputs[(i - 1) % #inputs + 1], 17) end; return checksum end\n"
+    prefix += "@native\n@noinline\nlocal function measure(limit) local checksum = 0; for i = 1, limit do checksum += dispatch(inputs[(i - 1) % #inputs + 1], 17) end; return checksum end\n"
     if diagnostic:
         return prefix + "measure(1)\n"
     prefix += f"measure({iterations}); measure({iterations})\n"
@@ -122,7 +122,7 @@ def source(shape, count, implementation, pattern, iterations, samples, diagnosti
 
 def execute(args, log):
     args = list(map(str, args))
-    args.insert(1, "--fflags=DebugLuauNoInline=true,DebugLuauSwitchComparisonNative=" + str(COMPARISON_NATIVE).lower())
+    args.insert(1, "--fflags=LuauNoInline=true,DebugLuauSwitchComparisonNative=" + str(COMPARISON_NATIVE).lower())
     result = subprocess.run(args, cwd=ROOT, text=True, capture_output=True, timeout=120, env=EXECUTION_ENV)
     status = f"\nProcess exit: {result.returncode} (0x{result.returncode & 0xffffffff:08X})\n" if result.returncode else ""
     log.write_text(result.stdout + result.stderr + status, encoding="utf-8")

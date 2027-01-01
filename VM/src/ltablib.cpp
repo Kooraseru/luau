@@ -11,7 +11,7 @@
 #include "ldebug.h"
 #include "lvm.h"
 
-LUAU_DYNAMIC_FASTFLAGVARIABLE(LuauTableFindImprovement, false)
+LUAU_FASTFLAG(LuauNoOverflows)
 
 static int foreachi(lua_State* L)
 {
@@ -304,7 +304,7 @@ static int tmove(lua_State* L)
 
 static void addfield(lua_State* L, luaL_Strbuf* b, int i, LuaTable* t)
 {
-    if (t && unsigned(i - 1) < unsigned(t->sizearray) && ttisstring(&t->array[i - 1]))
+    if (t && (FFlag::LuauNoOverflows ? unsigned(i) - 1 : unsigned(i - 1)) < unsigned(t->sizearray) && ttisstring(&t->array[i - 1]))
     {
         TString* ts = tsvalue(&t->array[i - 1]);
         luaL_addlstring(b, getstr(ts), ts->len);
@@ -598,62 +598,70 @@ static int tcreate(lua_State* L)
 static int tfind(lua_State* L)
 {
     int init = 1;
+    int nargs = int(L->top - L->base);
 
-    if (DFFlag::LuauTableFindImprovement)
-    {
-        int nargs = int(L->top - L->base);
-
-        if (nargs < 1 || !ttistable(L->base))
-            luaL_checktype(L, 1, LUA_TTABLE);
-        if (nargs < 2)
-            luaL_checkany(L, 2);
-        if (nargs >= 3 && !ttisnil(L->base + 2))
-            init = luaL_checkinteger(L, 3);
-    }
-    else
-    {
+    if (nargs < 1 || !ttistable(L->base))
         luaL_checktype(L, 1, LUA_TTABLE);
+    if (nargs < 2)
         luaL_checkany(L, 2);
-        init = luaL_optinteger(L, 3, 1);
-    }
+    if (nargs >= 3 && !ttisnil(L->base + 2))
+        init = luaL_checkinteger(L, 3);
 
     if (init < 1)
         luaL_argerror(L, 3, "index out of range");
 
     LuaTable* t = hvalue(L->base);
 
-    if (DFFlag::LuauTableFindImprovement)
+    if (init > t->sizearray && t->node == &luaH_dummynode)
     {
-        if (init > t->sizearray && t->node == &luaH_dummynode)
-        {
-            lua_pushnil(L);
-            return 1;
-        }
-
-        // Fast array search can only be performed when metamethod is absent/not used, as it can mutate table and relocate stack
-        if (!iscollectable(L->base + 1) || ttisnil(luaT_gettmbyobj(L, L->base + 1, TM_EQ)))
-        {
-            if (int index = luaH_rawfind(t, init, L->base + 1))
-                lua_pushinteger(L, index);
-            else
-                lua_pushnil(L);
-
-            return 1;
-        }
+        lua_pushnil(L);
+        return 1;
     }
 
-    for (int i = init;; ++i)
+    // Fast array search can only be performed when metamethod is absent/not used, as it can mutate table and relocate stack
+    if (!iscollectable(L->base + 1) || ttisnil(luaT_gettmbyobj(L, L->base + 1, TM_EQ)))
     {
-        const TValue* e = luaH_getnum(t, i);
-        if (ttisnil(e))
-            break;
+        if (int index = luaH_rawfind(t, init, L->base + 1))
+            lua_pushinteger(L, index);
+        else
+            lua_pushnil(L);
 
-        StkId v = L->base + 1;
+        return 1;
+    }
 
-        if (equalobj(L, v, e))
+    if (FFlag::LuauNoOverflows)
+    {
+        // cast to unsigned to avoid a signed integer overflow
+        for (unsigned i = unsigned(init); int(i) > 0; ++i)
         {
-            lua_pushinteger(L, i);
-            return 1;
+            const TValue* e = luaH_getnum(t, i);
+            if (ttisnil(e))
+                break;
+
+            StkId v = L->base + 1;
+
+            if (equalobj(L, v, e))
+            {
+                lua_pushinteger(L, i);
+                return 1;
+            }
+        }
+    }
+    else
+    {
+        for (int i = init;; ++i)
+        {
+            const TValue* e = luaH_getnum(t, i);
+            if (ttisnil(e))
+                break;
+
+            StkId v = L->base + 1;
+
+            if (equalobj(L, v, e))
+            {
+                lua_pushinteger(L, i);
+                return 1;
+            }
         }
     }
 
